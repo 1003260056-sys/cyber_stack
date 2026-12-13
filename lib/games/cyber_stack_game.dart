@@ -7,24 +7,38 @@ import 'package:flame/game.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../audio/game_sound_effects.dart';
+import '../game_result.dart';
+import '../levels/game_level.dart';
 import '../storage/high_score_store.dart';
 
 class CyberStackGame extends FlameGame with TapCallbacks {
-  static const double _initialBlockWidth = 120;
   static const double _maximumBlockHeight = 40;
   static const double _perfectAlignmentTolerance = 3;
-  static const double _initialSpeed = 200;
-  static const double _speedIncrement = 15;
-  static const double _maximumSpeed = 600;
 
   CyberStackGame({
     required this._highScoreStore,
     required this._soundEffects,
     this.soundEnabled = true,
-  });
+    this.level = GameLevel.endless,
+    this.onGameEnded,
+    this.onPlacement,
+  }) : speed = level.initialSpeed;
 
   final HighScoreStore _highScoreStore;
   final GameSoundEffects _soundEffects;
+
+  /// Level yang sedang dimainkan (default: Endless).
+  final GameLevel level;
+
+  /// Dipanggil saat permainan berakhir (kalah atau level selesai).
+  /// Jika diisi, layar Flutter yang menampilkan Game Over sehingga teks
+  /// bawaan Flame tidak ditampilkan dan tap tidak langsung me-restart.
+  final VoidCallback? onGameEnded;
+
+  /// Dipanggil setiap kali blok berhasil ditempatkan.
+  final void Function(bool isPerfect)? onPlacement;
+
+  double get _initialBlockWidth => level.initialBlockWidth;
 
   late TextComponent scoreText;
   late TextComponent highScoreText;
@@ -36,19 +50,23 @@ class CyberStackGame extends FlameGame with TapCallbacks {
   late TextComponent _startText;
   TextComponent? _pauseText;
   TextComponent? _gameOverText;
+  TextComponent? progressText;
 
   int score = 0;
   int highScore = 0;
   int combo = 0;
+  int maxCombo = 0;
+  int perfectPlacements = 0;
   bool isStarted = false;
   bool isPaused = false;
   bool isGameOver = false;
+  bool isLevelCleared = false;
   bool soundEnabled;
   double blockX = 0;
   double blockY = 0;
-  double blockWidth = _initialBlockWidth;
+  double blockWidth = 0;
   double blockHeight = _maximumBlockHeight;
-  double speed = _initialSpeed;
+  double speed;
   bool movingRight = true;
   bool _isInitialized = false;
 
@@ -107,6 +125,21 @@ class CyberStackGame extends FlameGame with TapCallbacks {
       ),
     );
     _startText = _createCenterText('TAP TO START', Colors.cyanAccent);
+    if (!level.isEndless) {
+      progressText = TextComponent(
+        text: _progressLabel,
+        position: Vector2(20, 104),
+        textRenderer: TextPaint(
+          style: TextStyle(
+            color: level.blockColor,
+            fontSize: 14,
+            fontWeight: FontWeight.bold,
+            letterSpacing: 1,
+          ),
+        ),
+      );
+      add(progressText!);
+    }
 
     _baseBlock = _createBlock(
       x: baseX,
@@ -120,7 +153,7 @@ class CyberStackGame extends FlameGame with TapCallbacks {
       x: blockX,
       y: blockY,
       width: blockWidth,
-      color: Colors.purpleAccent,
+      color: level.blockColor,
     );
 
     add(scoreText);
@@ -226,7 +259,10 @@ class CyberStackGame extends FlameGame with TapCallbacks {
       return;
     }
     if (isGameOver) {
-      restart();
+      // Saat ada overlay Flutter, restart dilakukan lewat tombol overlay.
+      if (onGameEnded == null) {
+        restart();
+      }
     } else if (!isStarted) {
       isStarted = true;
       _startText.removeFromParent();
@@ -272,10 +308,13 @@ class CyberStackGame extends FlameGame with TapCallbacks {
 
     score = 0;
     combo = 0;
-    speed = _initialSpeed;
+    maxCombo = 0;
+    perfectPlacements = 0;
+    speed = level.initialSpeed;
     isStarted = false;
     isPaused = false;
     isGameOver = false;
+    isLevelCleared = false;
     movingRight = true;
     blockWidth = math.min(_initialBlockWidth, size.x).toDouble();
     blockHeight = math.min(_maximumBlockHeight, size.y / 2).toDouble();
@@ -293,14 +332,31 @@ class CyberStackGame extends FlameGame with TapCallbacks {
       ..clear()
       ..add(_baseBlock);
     _topBlock = _baseBlock;
+    progressText?.text = _progressLabel;
     movingBlock = _createBlock(
       x: blockX,
       y: blockY,
       width: blockWidth,
-      color: Colors.purpleAccent,
+      color: level.blockColor,
     );
     add(movingBlock);
   }
+
+  /// Jumlah blok yang sudah ditempatkan (tidak termasuk blok dasar).
+  int get blocksPlaced => _stackBlocks.length - 1;
+
+  String get _progressLabel =>
+      '${level.label}  •  $blocksPlaced/${level.targetBlocks}';
+
+  /// Ringkasan hasil permainan saat ini.
+  GameResult get result => GameResult(
+    level: level,
+    score: score,
+    blocksPlaced: blocksPlaced,
+    perfectPlacements: perfectPlacements,
+    maxCombo: maxCombo,
+    cleared: isLevelCleared,
+  );
 
   void lockMovingBlock() {
     if (isGameOver || isPaused) {
@@ -339,6 +395,12 @@ class CyberStackGame extends FlameGame with TapCallbacks {
     _stackBlocks.add(movingBlock);
 
     combo = isPerfect ? combo + 1 : 0;
+    if (isPerfect) {
+      perfectPlacements++;
+    }
+    maxCombo = math.max(maxCombo, combo);
+    progressText?.text = _progressLabel;
+    onPlacement?.call(isPerfect);
     final pointsEarned = 1 + combo;
     score += pointsEarned;
     scoreText.text = 'SCORE: $score';
@@ -348,11 +410,20 @@ class CyberStackGame extends FlameGame with TapCallbacks {
       highScoreText.text = 'BEST: $highScore';
       unawaited(_persistHighScore(score));
     }
-    speed = math.min(speed + _speedIncrement, _maximumSpeed).toDouble();
+    speed = math
+        .min(speed + level.speedIncrement, level.maximumSpeed)
+        .toDouble();
+
+    final target = level.targetBlocks;
+    if (target != null && blocksPlaced >= target) {
+      _endGame(cleared: true);
+      return;
+    }
 
     final nextBlockY = movingBlock.position.y - blockHeight;
     if (nextBlockY < 0 || movingBlock.position.y <= 0) {
-      _endGame();
+      // Pada mode level, menara yang menyentuh langit dianggap berhasil.
+      _endGame(cleared: !level.isEndless);
       return;
     }
 
@@ -365,7 +436,7 @@ class CyberStackGame extends FlameGame with TapCallbacks {
       x: blockX,
       y: blockY,
       width: blockWidth,
-      color: Colors.purpleAccent,
+      color: level.blockColor,
     );
     add(movingBlock);
   }
@@ -383,16 +454,27 @@ class CyberStackGame extends FlameGame with TapCallbacks {
     );
   }
 
-  void _endGame() {
+  void _endGame({bool cleared = false}) {
     if (isGameOver) {
       return;
     }
 
     isGameOver = true;
-    _playSound(_soundEffects.playGameOver);
+    isLevelCleared = cleared;
+    if (cleared) {
+      _playSound(() => _soundEffects.playPlacement(isCombo: true));
+    } else {
+      _playSound(_soundEffects.playGameOver);
+    }
+
+    final callback = onGameEnded;
+    if (callback != null) {
+      callback();
+      return;
+    }
     _gameOverText = _createCenterText(
-      'GAME OVER\nTAP TO RESTART',
-      Colors.redAccent,
+      cleared ? 'LEVEL CLEARED\nTAP TO RESTART' : 'GAME OVER\nTAP TO RESTART',
+      cleared ? Colors.greenAccent : Colors.redAccent,
     );
     add(_gameOverText!);
   }
