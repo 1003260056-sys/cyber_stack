@@ -1,15 +1,24 @@
 import 'dart:io';
-import 'dart:ui' show Size;
 
 import 'package:cyber_stack/audio/game_sound_effects.dart';
+import 'package:cyber_stack/game_result.dart';
+import 'package:cyber_stack/game_services.dart';
 import 'package:cyber_stack/games/cyber_stack_game.dart';
+import 'package:cyber_stack/levels/game_level.dart';
+import 'package:cyber_stack/screens/game_screen.dart';
+import 'package:cyber_stack/screens/level_select_screen.dart';
+import 'package:cyber_stack/screens/result_screen.dart';
+import 'package:cyber_stack/screens/settings_screen.dart';
+import 'package:cyber_stack/screens/splash_screen.dart';
 import 'package:cyber_stack/storage/game_settings_store.dart';
 import 'package:cyber_stack/main.dart' as app;
 import 'package:cyber_stack/storage/high_score_store.dart';
+import 'package:cyber_stack/storage/progress_store.dart';
 import 'package:flame/components.dart';
 import 'package:flame/game.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive/hive.dart';
+import 'package:material_ui/material_ui.dart';
 
 class FakeHighScoreStore implements HighScoreStore {
   FakeHighScoreStore([this.highScore = 0]);
@@ -45,9 +54,10 @@ class FakeGameSoundEffects implements GameSoundEffects {
 }
 
 class FakeGameSettingsStore implements GameSettingsStore {
-  FakeGameSettingsStore({this.soundEnabled = true});
+  FakeGameSettingsStore({this.soundEnabled = true, this.hapticsEnabled = true});
 
   bool soundEnabled;
+  bool hapticsEnabled;
 
   @override
   Future<bool> loadSoundEnabled() async => soundEnabled;
@@ -56,6 +66,49 @@ class FakeGameSettingsStore implements GameSettingsStore {
   Future<void> saveSoundEnabled(bool enabled) async {
     soundEnabled = enabled;
   }
+
+  @override
+  Future<bool> loadHapticsEnabled() async => hapticsEnabled;
+
+  @override
+  Future<void> saveHapticsEnabled(bool enabled) async {
+    hapticsEnabled = enabled;
+  }
+}
+
+GameServices createServices({
+  GameSoundEffects? soundEffects,
+  GameSettingsStore? settingsStore,
+  ProgressStore? progressStore,
+  bool soundEnabled = true,
+}) {
+  return GameServices(
+    highScoreStore: FakeHighScoreStore(),
+    soundEffects: soundEffects ?? FakeGameSoundEffects(),
+    settingsStore: settingsStore ?? FakeGameSettingsStore(),
+    progressStore: progressStore ?? InMemoryProgressStore(),
+    soundEnabled: soundEnabled,
+    hapticsEnabled: false,
+  );
+}
+
+Future<CyberStackGame> pumpGameScreen(
+  WidgetTester tester,
+  GameServices services, {
+  GameLevel level = GameLevel.endless,
+}) async {
+  await tester.pumpWidget(
+    MaterialApp(
+      home: GameScreen(services: services, level: level),
+    ),
+  );
+  final gameWidget = tester.widget<GameWidget<CyberStackGame>>(
+    find.byType(GameWidget<CyberStackGame>),
+  );
+  final game = gameWidget.game!;
+  await game.toBeLoaded();
+  await tester.pump();
+  return game;
 }
 
 Future<CyberStackGame> loadGame(
@@ -217,19 +270,7 @@ void main() {
   });
 
   testWidgets('pause button pauses and resumes the game', (tester) async {
-    await tester.pumpWidget(
-      app.CyberStackApp(
-        highScoreStore: FakeHighScoreStore(),
-        soundEffects: FakeGameSoundEffects(),
-        settingsStore: FakeGameSettingsStore(),
-        soundEnabled: true,
-      ),
-    );
-    final gameWidget = tester.widget<GameWidget<CyberStackGame>>(
-      find.byType(GameWidget<CyberStackGame>),
-    );
-    final game = gameWidget.game!;
-    await game.toBeLoaded();
+    final game = await pumpGameScreen(tester, createServices());
     game.isStarted = true;
     final startingX = game.blockX;
 
@@ -251,19 +292,10 @@ void main() {
   ) async {
     final settingsStore = FakeGameSettingsStore();
     final soundEffects = FakeGameSoundEffects();
-    await tester.pumpWidget(
-      app.CyberStackApp(
-        highScoreStore: FakeHighScoreStore(),
-        soundEffects: soundEffects,
-        settingsStore: settingsStore,
-        soundEnabled: true,
-      ),
+    final game = await pumpGameScreen(
+      tester,
+      createServices(soundEffects: soundEffects, settingsStore: settingsStore),
     );
-    final gameWidget = tester.widget<GameWidget<CyberStackGame>>(
-      find.byType(GameWidget<CyberStackGame>),
-    );
-    final game = gameWidget.game!;
-    await game.toBeLoaded();
 
     await tester.tap(find.byTooltip('Mute sound'));
     await tester.pump();
@@ -407,5 +439,175 @@ void main() {
     }
 
     expect(game.isGameOver, isTrue);
+  });
+
+  test('progress store unlocks levels and keeps the best result', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'cyber-stack-progress-',
+    );
+    try {
+      Hive.init(directory.path);
+      final store = HiveProgressStore(await Hive.openBox<int>('progress'));
+
+      expect(await store.loadUnlockedLevel(), 1);
+      expect(
+        await store.saveResult(level: 1, score: 5, stars: 0, cleared: false),
+        isTrue,
+      );
+      expect(await store.loadUnlockedLevel(), 1);
+      expect(
+        await store.saveResult(level: 1, score: 12, stars: 2, cleared: true),
+        isTrue,
+      );
+      expect(
+        await store.saveResult(level: 1, score: 9, stars: 1, cleared: true),
+        isFalse,
+      );
+      expect(await store.loadUnlockedLevel(), 2);
+      expect(await store.loadBestScore(1), 12);
+      expect(await store.loadStars(1), 2);
+
+      await store.reset();
+      expect(await store.loadUnlockedLevel(), 1);
+      expect(await store.loadBestScore(1), 0);
+    } finally {
+      await Hive.close();
+      await directory.delete(recursive: true);
+    }
+  });
+
+  test('result stars and achievements follow the run stats', () {
+    final level = campaignLevels.first;
+    const failed = GameResult(
+      level: GameLevel.endless,
+      score: 30,
+      blocksPlaced: 10,
+      perfectPlacements: 2,
+      maxCombo: 1,
+      cleared: false,
+    );
+    expect(failed.stars, 2);
+
+    final perfectRun = GameResult(
+      level: level,
+      score: 40,
+      blocksPlaced: level.targetBlocks!,
+      perfectPlacements: level.targetBlocks!,
+      maxCombo: level.targetBlocks!,
+      cleared: true,
+      isNewBest: true,
+    );
+    expect(perfectRun.stars, 3);
+    expect(perfectRun.achievements.every((a) => a.unlocked), isTrue);
+
+    final notCleared = GameResult(
+      level: level,
+      score: 3,
+      blocksPlaced: 3,
+      perfectPlacements: 0,
+      maxCombo: 0,
+      cleared: false,
+    );
+    expect(notCleared.stars, 0);
+  });
+
+  testWidgets('a level is cleared after placing the target blocks', (
+    tester,
+  ) async {
+    final level = campaignLevels.first;
+    var ended = false;
+    tester.view
+      ..physicalSize = const Size(800, 1200)
+      ..devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final game = CyberStackGame(
+      highScoreStore: FakeHighScoreStore(),
+      soundEffects: FakeGameSoundEffects(),
+      level: level,
+      onGameEnded: () => ended = true,
+    );
+    await tester.pumpWidget(GameWidget(game: game));
+    await game.toBeLoaded();
+    await tester.pump();
+    game.pauseEngine();
+
+    expect(game.blockWidth, level.initialBlockWidth);
+    expect(game.speed, level.initialSpeed);
+    final baseX = (game.size.x - game.blockWidth) / 2;
+    for (var i = 0; i < level.targetBlocks!; i++) {
+      game
+        ..blockX = baseX
+        ..movingBlock.position.x = baseX
+        ..lockMovingBlock();
+    }
+
+    expect(ended, isTrue);
+    expect(game.isGameOver, isTrue);
+    expect(game.isLevelCleared, isTrue);
+    expect(game.result.stars, 3);
+  });
+
+  testWidgets('splash screen leads to the main menu and level selection', (
+    tester,
+  ) async {
+    await tester.pumpWidget(app.CyberStackApp(services: createServices()));
+    expect(find.byType(SplashScreen), findsOneWidget);
+    expect(find.text('CYBER STACK'), findsOneWidget);
+
+    await tester.pump(SplashScreen.duration);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('PLAY'), findsOneWidget);
+    expect(find.text('SETTINGS'), findsOneWidget);
+
+    await tester.tap(find.text('PLAY'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.byType(LevelSelectScreen), findsOneWidget);
+    expect(find.text('NEON DISTRICT'), findsOneWidget);
+    expect(find.byIcon(Icons.lock), findsWidgets);
+  });
+
+  testWidgets('game over overlay opens the result screen', (tester) async {
+    final progressStore = InMemoryProgressStore();
+    final game = await pumpGameScreen(
+      tester,
+      createServices(progressStore: progressStore),
+      level: campaignLevels.first,
+    );
+    game
+      ..blockX = 0
+      ..movingBlock.position.x = 0
+      ..lockMovingBlock();
+    await tester.pump();
+
+    expect(find.text('GAME OVER'), findsOneWidget);
+    await tester.tap(find.text('VIEW RESULT'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+
+    expect(find.byType(ResultScreen), findsOneWidget);
+    expect(find.text('MISSION FAILED'), findsOneWidget);
+    expect(find.text('ACHIEVEMENTS'), findsOneWidget);
+    expect(progressStore.unlockedLevel, 1);
+    await tester.pump(const Duration(seconds: 2));
+  });
+
+  testWidgets('settings screen toggles sound and vibration', (tester) async {
+    final settingsStore = FakeGameSettingsStore();
+    final services = createServices(settingsStore: settingsStore);
+    await tester.pumpWidget(
+      MaterialApp(home: SettingsScreen(services: services)),
+    );
+
+    await tester.tap(find.text('Sound Effects'));
+    await tester.pump();
+    expect(services.soundEnabled.value, isFalse);
+    expect(settingsStore.soundEnabled, isFalse);
+
+    await tester.tap(find.text('Vibration'));
+    await tester.pump();
+    expect(services.hapticsEnabled.value, isTrue);
+    expect(settingsStore.hapticsEnabled, isTrue);
   });
 }
